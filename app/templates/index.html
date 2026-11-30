@@ -51,6 +51,8 @@
   .cell.stored   { background:rgba(127,140,141,.22); }
   .cell.mismatch { background:rgba(231,76,60,.25); border-color:var(--bad); }
   .cell.missing  { background:#0c1220; color:var(--muted); }
+  .cell.rejected { outline:2px dashed var(--warn); outline-offset:-2px; }
+  .rej-tag { color:var(--warn); font-size:10px; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line);
           font-family:ui-monospace,monospace; }
@@ -71,6 +73,8 @@
 <body>
 <main>
 <h1>冷卷 Merkle 恢复台</h1>
+
+{% macro fmt_time(ts) %}{% if ts %}{{ ts|round(0)|int|datetime }}{% else %}—{% endif %}{% endmacro %}
 
 {% with msgs = get_flashed_messages(with_categories=true) %}
   {% for cat, m in msgs %}<div class="flash {{ cat }}">{{ m }}</div>{% endfor %}
@@ -122,6 +126,9 @@
     <div class="stat"><div class="k">证明数 / 路径节点数</div>
       <div class="v">{{ s.counters.proof_uploads }}
         / {{ s.counters.proof_path_elements_total }}</div></div>
+    <div class="stat"><div class="k">累计拒收错传证明</div>
+      <div class="v" style="color:var(--warn)">
+        {{ s.counters.proof_rejections_total }}</div></div>
   </div>
 </div>
 
@@ -136,17 +143,22 @@
       {{ s.counts.mismatch }}</span>
     <span><i class="dot" style="background:#28314a"></i>缺失
       {{ s.counts.missing }}</span>
+    <span><i class="dot" style="background:var(--warn)"></i>虚线框＝该路径有被拒收的证明
+      {{ s.subtrees_with_rejection|length }}</span>
   </div>
   <div class="grid" style="margin-top:12px">
     {% for leaf in s.leaves %}
       {% if leaf.status == 'verified' %}
-        <a class="cell verified" title="片 {{ leaf.index }} 已验证，点击下载"
+        <a class="cell verified {{ 'rejected' if leaf.proof_rejected else '' }}"
+           title="片 {{ leaf.index }} 已验证，点击下载{% if leaf.proof_rejected %}；该路径有被拒收的证明（有效证明仍在生效）{% endif %}"
            href="{{ url_for('download', leaf_idx=leaf.index) }}">
-          #{{ leaf.index }} ✓</a>
+          #{{ leaf.index }} ✓{% if leaf.proof_rejected %}
+          <div class="rej-tag">拒收</div>{% endif %}</a>
       {% else %}
-        <div class="cell {{ leaf.status }}"
-             title="片 {{ leaf.index }} {{ leaf.status }} {{ leaf.flags|join(' ') }}">
-          #{{ leaf.index }}</div>
+        <div class="cell {{ leaf.status }} {{ 'rejected' if leaf.proof_rejected else '' }}"
+             title="片 {{ leaf.index }} {{ leaf.status }} {{ leaf.flags|join(' ') }}{% if leaf.proof_rejected %}；该路径有被拒收的证明{% endif %}">
+          #{{ leaf.index }}{% if leaf.proof_rejected %}
+          <div class="rej-tag">拒收</div>{% endif %}</div>
       {% endif %}
     {% endfor %}
   </div>
@@ -156,19 +168,36 @@
   <h2 style="margin-top:0">子树证明与范围状态</h2>
   {% if s.subtrees %}
   <table>
-    <tr><th>层级</th><th>节点</th><th>叶子范围</th><th>摘要</th>
-        <th>路径长</th><th>状态</th></tr>
+    <tr><th>层级</th><th>节点</th><th>叶子范围</th>
+        <th>已接受摘要（正文核验结果）</th>
+        <th>路径长</th><th>状态</th>
+        <th>最近拒收证明摘要</th><th>拒收次数 / 时间</th></tr>
     {% for t in s.subtrees %}
     <tr class="{{ 'bad' if t.status in bad_statuses else '' }}">
       <td>L{{ t.level }}</td><td>#{{ t.index }}</td>
       <td>[{{ t.span[0] }}, {{ t.span[1] }})</td>
-      <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis">
-        {{ t.digest[:16] }}…</td>
+      <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis"
+          title="{{ t.digest }}">{{ t.digest[:16] }}…</td>
       <td>{{ t.path_len }}</td>
       <td><span class="pill {{ t.status }}">{{ t.status }}</span></td>
+      {% if t.rejected_digest %}
+      <td class="mono" style="max-width:180px;overflow:hidden;
+          text-overflow:ellipsis;color:var(--warn)"
+          title="{{ t.rejected_digest }}">
+        {{ t.rejected_digest[:16] }}…</td>
+      <td style="color:var(--warn)">
+        {{ t.rejected_count }} / {{ fmt_time(t.rejected_at) }}</td>
+      {% else %}
+      <td style="color:var(--muted)">无</td>
+      <td style="color:var(--muted)">0 / —</td>
+      {% endif %}
     </tr>
     {% endfor %}
   </table>
+  <p style="color:var(--muted);font-size:12px;margin-bottom:0">
+    拒收的证明不会覆盖已接受摘要：该子树补片/重传仍按“已接受摘要”核验；
+    仅当该子树收到能折回封存根的有效证明时，拒收提示才清除（即使正文仍缺片或不匹配）。
+  </p>
   {% else %}
   <p style="color:var(--muted)">尚无子树证明。</p>
   {% endif %}

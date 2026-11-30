@@ -9,8 +9,11 @@ Storage layout (everything lives under one data directory)
     - ``meta``     : sealed root, leaf count, creation timestamp
     - ``digests``  : every Merkle node digest already derivable from stored
                      chunks (level 0 = leaf digests)
-    - ``anchors``  : subtree digests authenticated by path proofs, together
-                     with their verification status
+    - ``anchors``  : subtree digests authenticated by path proofs, their
+                     verification status, and the most recently *rejected*
+                     proof banner (``rejected_*`` columns). A rejected proof
+                     never overwrites the accepted digest/path; the banner is
+                     only cleared by the next accepted proof
     - ``counters`` : persisted read/write counters, so numbers survive a
                      restart
 
@@ -55,6 +58,13 @@ CREATE TABLE IF NOT EXISTS anchors (
     digest     BLOB NOT NULL,
     path_json  TEXT NOT NULL DEFAULT '',
     updated_at REAL NOT NULL,
+    -- The most recent proof rejected for this subtree. A rejection never
+    -- overwrites an already accepted proof: these columns are the only thing
+    -- a bad proof is allowed to touch. Cleared by the next accepted proof.
+    rejected_digest     BLOB,
+    rejected_path_json  TEXT NOT NULL DEFAULT '',
+    rejected_at         REAL,
+    rejected_count      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (level, idx)
 );
 CREATE TABLE IF NOT EXISTS counters (
@@ -63,6 +73,17 @@ CREATE TABLE IF NOT EXISTS counters (
 );
 """
 
+# Columns added after the first shipped schema; old SQLite volumes are upgraded
+# in-place in _migrate() so an existing named Docker volume keeps working.
+ANCHOR_REJECTION_COLUMNS = (
+    ("rejected_digest", "ALTER TABLE anchors ADD COLUMN rejected_digest BLOB"),
+    ("rejected_path_json",
+     "ALTER TABLE anchors ADD COLUMN rejected_path_json TEXT NOT NULL DEFAULT ''"),
+    ("rejected_at", "ALTER TABLE anchors ADD COLUMN rejected_at REAL"),
+    ("rejected_count",
+     "ALTER TABLE anchors ADD COLUMN rejected_count INTEGER NOT NULL DEFAULT 0"),
+)
+
 COUNTER_KEYS = (
     "digest_reads_total",       # counted digest-table reads (all write paths)
     "body_rereads_total",        # stored bodies read back for verification (always 0)
@@ -70,6 +91,7 @@ COUNTER_KEYS = (
     "proof_uploads",
     "chunk_overwrites",
     "proof_path_elements_total",
+    "proof_rejections_total",    # proofs refused because they do not fold to root
     "last_chunk_digest_reads",   # read count of the most recent chunk upload
     "last_proof_digest_reads",   # read count of the most recent proof upload
 )
@@ -106,9 +128,32 @@ class RecoveryStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._conn.commit()
         self.counters: dict[str, int] = {k: 0 for k in COUNTER_KEYS}
         self._load_counters()
+
+    def _migrate(self) -> None:
+        """Upgrade an older SQLite volume in place, preserving every row.
+
+        Volumes created before proof rejections were tracked lack the four
+        ``rejected_*`` columns. They are added lazily; legacy ``proof_invalid``
+        anchors are backfilled so their last-rejected digest keeps showing
+        after the upgrade instead of silently disappearing.
+        """
+        existing = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(anchors)")
+        }
+        for name, ddl in ANCHOR_REJECTION_COLUMNS:
+            if name not in existing:
+                self._conn.execute(ddl)
+        self._conn.execute(
+            "UPDATE anchors SET rejected_digest = digest, "
+            "rejected_path_json = path_json, rejected_at = updated_at, "
+            "rejected_count = 1 "
+            "WHERE status = ? AND rejected_digest IS NULL",
+            (PROOF_INVALID,),
+        )
 
     # ------------------------------------------------------------------ meta
     @property
@@ -217,22 +262,77 @@ class RecoveryStore:
         )
 
     # ------------------------------------------------------------- anchor I/O
+    ANCHOR_COLUMNS = (
+        "level, idx, status, digest, path_json, updated_at, "
+        "rejected_digest, rejected_path_json, rejected_at, rejected_count"
+    )
+
     def _get_anchor(self, level: int, idx: int) -> sqlite3.Row | None:
         return self._conn.execute(
-            "SELECT level, idx, status, digest, path_json, updated_at "
-            "FROM anchors WHERE level=? AND idx=?",
+            f"SELECT {self.ANCHOR_COLUMNS} FROM anchors WHERE level=? AND idx=?",
             (level, idx),
         ).fetchone()
 
     def _put_anchor(self, level: int, idx: int, status: str,
                     digest: bytes, path_json: str) -> None:
+        """Insert/replace an anchor's *accepted proof* columns.
+
+        Used both when a proof is accepted and when chunk uploads re-evaluate
+        an existing anchor's status (pending -> body_mismatch -> verified).
+        The rejection banner is deliberately left untouched here: only an
+        accepted proof is allowed to clear it, via ``_clear_rejection``.
+        Rejected proofs never go through this method, so they cannot clobber
+        an accepted digest/path/status.
+        """
         self._conn.execute(
-            "INSERT INTO anchors(level, idx, status, digest, path_json, updated_at)"
-            " VALUES(?, ?, ?, ?, ?, ?) "
+            "INSERT INTO anchors(level, idx, status, digest, path_json, "
+            "updated_at, rejected_digest, rejected_path_json, rejected_at, "
+            "rejected_count) VALUES(?, ?, ?, ?, ?, ?, NULL, '', NULL, 0) "
             "ON CONFLICT(level, idx) DO UPDATE SET status=excluded.status, "
             "digest=excluded.digest, path_json=excluded.path_json, "
             "updated_at=excluded.updated_at",
             (level, idx, status, digest, path_json, time.time()),
+        )
+
+    def _record_rejection(self, level: int, idx: int,
+                          digest: bytes, path_json: str) -> None:
+        """Persist a rejected proof without touching any accepted proof.
+
+        * No anchor yet (or an already-invalid one): create/keep a
+          ``proof_invalid`` anchor carrying the rejected payload.
+        * A valid proof is on record: its row stays byte-for-byte identical;
+          only the ``rejected_*`` banner columns are updated.
+        """
+        row = self._get_anchor(level, idx)
+        now = time.time()
+        prior_count = int(row["rejected_count"]) if row is not None else 0
+        if row is None or row["status"] == PROOF_INVALID:
+            status = PROOF_INVALID
+            accepted_digest = digest
+            accepted_path = path_json
+        else:
+            # Preserve the accepted proof exactly; only the banner changes.
+            status = row["status"]
+            accepted_digest = row["digest"]
+            accepted_path = row["path_json"]
+        self._conn.execute(
+            "INSERT INTO anchors(level, idx, status, digest, path_json, "
+            "updated_at, rejected_digest, rejected_path_json, rejected_at, "
+            "rejected_count) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(level, idx) DO UPDATE SET "
+            "rejected_digest=excluded.rejected_digest, "
+            "rejected_path_json=excluded.rejected_path_json, "
+            "rejected_at=excluded.rejected_at, "
+            "rejected_count=excluded.rejected_count",
+            (level, idx, status, accepted_digest, accepted_path, now,
+             digest, path_json, now, prior_count + 1),
+        )
+
+    def _clear_rejection(self, level: int, idx: int) -> None:
+        self._conn.execute(
+            "UPDATE anchors SET rejected_digest=NULL, rejected_path_json='', "
+            "rejected_at=NULL, rejected_count=0 WHERE level=? AND idx=?",
+            (level, idx),
         )
 
     def _anchors_on_path(self, leaf_idx: int) -> dict[int, sqlite3.Row]:
@@ -375,7 +475,15 @@ class RecoveryStore:
     # ------------------------------------------------------------ proof upload
     def upload_proof(self, level: int, index: int, digest: bytes,
                      path: list[bytes]) -> dict:
-        """Register a path-proof for a subtree digest."""
+        """Register a path-proof for a subtree digest.
+
+        A proof whose path does not fold to the sealed root is *rejected*:
+        it never overwrites an already accepted proof for this subtree. The
+        rejected digest/path are kept in a separate banner (``rejected_*``)
+        and surface on the page and in ``/snapshot``; the next accepted proof
+        clears the banner. Re-sent or repaired bodies keep being checked
+        against the previously accepted proof, because that anchor is intact.
+        """
         with self.lock:
             if not self.initialized:
                 raise RecoveryError("initialize the recovery job first")
@@ -402,20 +510,38 @@ class RecoveryStore:
                 n, level, index, digest, path, root
             )
             path_json = json.dumps([p.hex() for p in path])
+            lo, hi = merkle.subtree_span(n, level, index)
 
             if not proof_ok:
-                self._put_anchor(level, index, PROOF_INVALID, digest, path_json)
+                prior = self._get_anchor(level, index)
+                had_valid = prior is not None and prior["status"] != PROOF_INVALID
+                self._record_rejection(level, index, digest, path_json)
                 self._bump("proof_uploads")
+                self._bump("proof_rejections_total")
                 self._bump("proof_path_elements_total", len(path))
                 reads = self.counters["digest_reads_total"] - reads_before
                 self.counters["last_proof_digest_reads"] = reads
                 self._persist_counters()
                 self._conn.commit()
-                lo, hi = merkle.subtree_span(n, level, index)
+                row = self._get_anchor(level, index)
                 return {
                     "level": level, "index": index, "span": [lo, hi],
-                    "status": PROOF_INVALID, "digest_reads": reads,
+                    "status": PROOF_INVALID,
+                    "accepted": False,
+                    "rejected": True,
+                    "kept_previous_proof": had_valid,
+                    # The status currently governing this subtree's range:
+                    # the accepted proof's status when one exists, otherwise
+                    # proof_invalid.
+                    "effective_status": row["status"],
+                    "digest_reads": reads,
                     "path_elements": len(path),
+                    "rejected_digest": digest.hex(),
+                    "rejected_at": row["rejected_at"],
+                    "rejected_count": int(row["rejected_count"]),
+                    "accepted_digest": (
+                        prior["digest"].hex() if had_valid else None
+                    ),
                 }
 
             current = self._get_digest(level, index)
@@ -423,6 +549,9 @@ class RecoveryStore:
             if current is not None:
                 status = VERIFIED if current == digest else BODY_MISMATCH
             self._put_anchor(level, index, status, digest, path_json)
+            # An accepted proof is the only event that clears the banner —
+            # even if the bodies are still missing or mismatched afterwards.
+            self._clear_rejection(level, index)
 
             self._bump("proof_uploads")
             self._bump("proof_path_elements_total", len(path))
@@ -430,11 +559,17 @@ class RecoveryStore:
             self.counters["last_proof_digest_reads"] = reads
             self._persist_counters()
             self._conn.commit()
-            lo, hi = merkle.subtree_span(n, level, index)
             return {
                 "level": level, "index": index, "span": [lo, hi],
-                "status": status, "digest_reads": reads,
+                "status": status,
+                "accepted": True,
+                "rejected": False,
+                "kept_previous_proof": False,
+                "digest_reads": reads,
                 "path_elements": len(path),
+                # An accepted proof clears any earlier rejection banner.
+                "rejected_digest": None,
+                "rejected_count": 0,
             }
 
     # --------------------------------------------------------------- download
@@ -456,7 +591,7 @@ class RecoveryStore:
         with self.lock:
             n, h = self.leaf_count, self.height
             anchors = list(self._conn.execute(
-                "SELECT level, idx, status, digest FROM anchors"
+                f"SELECT {self.ANCHOR_COLUMNS} FROM anchors"
             ))
             stored = {
                 row[0] for row in self._conn.execute(
@@ -471,20 +606,25 @@ class RecoveryStore:
                 status = "stored" if i in stored or i in on_disk else "missing"
                 bad: list[str] = []
                 verified = False
-                for level, idx, st, digest in anchors:
+                proof_rejected = False
+                for row in anchors:
+                    level, idx, st = row["level"], row["idx"], row["status"]
                     if (i >> level) != idx:
                         continue
                     if st == VERIFIED:
                         verified = True
                     elif st in BAD_STATUSES:
                         bad.append(f"L{level}#{idx}:{st}")
+                    if row["rejected_digest"] is not None:
+                        proof_rejected = True
                 if verified:
                     status = "verified"
                 elif bad:
                     status = "mismatch"
                 states.append(
                     {"index": i, "status": status, "flags": bad,
-                     "on_disk": i in on_disk}
+                     "on_disk": i in on_disk,
+                     "proof_rejected": proof_rejected}
                 )
             return states
 
@@ -492,16 +632,33 @@ class RecoveryStore:
         with self.lock:
             n = self.leaf_count
             rows = []
-            for level, idx, st, digest, path_json, updated_at in self._conn.execute(
-                "SELECT level, idx, status, digest, path_json, updated_at "
-                "FROM anchors ORDER BY level, idx"
+            for row in self._conn.execute(
+                f"SELECT {self.ANCHOR_COLUMNS} FROM anchors "
+                "ORDER BY level, idx"
             ):
+                level, idx = row["level"], row["idx"]
                 lo, hi = merkle.subtree_span(n, level, idx)
+                rejected_digest = row["rejected_digest"]
                 rows.append({
                     "level": level, "index": idx, "span": [lo, hi],
-                    "status": st, "digest": digest.hex(),
-                    "path_len": len(json.loads(path_json)) if path_json else 0,
-                    "updated_at": updated_at,
+                    "status": row["status"],
+                    "digest": row["digest"].hex(),
+                    "path_len": len(json.loads(row["path_json"]))
+                    if row["path_json"] else 0,
+                    "updated_at": row["updated_at"],
+                    # Most recent proof rejected for this subtree. None means
+                    # no rejection is on record (or it was cleared by an
+                    # accepted proof).
+                    "rejected_digest": (
+                        rejected_digest.hex()
+                        if rejected_digest is not None else None
+                    ),
+                    "rejected_path_len": (
+                        len(json.loads(row["rejected_path_json"]))
+                        if row["rejected_path_json"] else 0
+                    ),
+                    "rejected_at": row["rejected_at"],
+                    "rejected_count": int(row["rejected_count"]),
                 })
             return rows
 
@@ -511,6 +668,7 @@ class RecoveryStore:
             counts = {"verified": 0, "stored": 0, "mismatch": 0, "missing": 0}
             for s in states:
                 counts[s["status"]] += 1
+            subtrees = self.subtree_rows() if self.initialized else []
             h = self.height
             return {
                 "initialized": self.initialized,
@@ -521,7 +679,18 @@ class RecoveryStore:
                 "counts": counts,
                 "counters": dict(self.counters),
                 "leaves": states,
-                "subtrees": self.subtree_rows() if self.initialized else [],
+                "subtrees": subtrees,
+                # Subtrees still showing a last-rejected-proof banner. The
+                # banner is only cleared when that subtree receives a proof
+                # that folds to the sealed root.
+                "subtrees_with_rejection": [
+                    {"level": t["level"], "index": t["index"],
+                     "span": t["span"],
+                     "rejected_digest": t["rejected_digest"],
+                     "rejected_at": t["rejected_at"],
+                     "rejected_count": t["rejected_count"]}
+                    for t in subtrees if t["rejected_digest"] is not None
+                ],
             }
 
     def close(self) -> None:

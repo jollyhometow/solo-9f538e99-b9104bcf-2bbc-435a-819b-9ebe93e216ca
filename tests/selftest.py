@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import time
@@ -257,6 +258,252 @@ def test_read_budget_and_no_body_reread() -> None:
           all(s["status"] == "verified" for s in st.leaf_states()))
 
 
+def test_misrouted_proof_keeps_valid_proof() -> None:
+    print("[misrouted proof: reject, never overwrite]")
+    st = fresh_store()
+    n = 16
+    chunks = make_chunks(n)
+    leaves = [merkle.leaf_digest(c) for c in chunks]
+    levels = merkle.build_levels(leaves)
+    root = levels[-1][0]
+    st.initialize(n, root.hex())
+    h = st.height
+
+    # subtree L2#0 covers leaves 0..3; accept the genuine proof first
+    good_path = proof_for(levels, 2, 0)
+    rep = st.upload_proof(2, 0, levels[2][0], good_path)
+    check("genuine proof pending", rep["status"] == PENDING
+          and rep["accepted"] and not rep["rejected"])
+
+    # bodies of the subtree arrive; it becomes verified and downloadable
+    for i in range(4):
+        st.upload_chunk(i, chunks[i])
+    check("subtree verified before misroute", st.leaf_is_verified(0))
+
+    # operator misroutes a proof to the same subtree: wrong sibling path,
+    # and a bogus subtree digest that does not belong to this tree at all
+    bogus_digest = bytes((i + 7) for i in range(32))
+    bad_path = [bytes(32)] + good_path[1:]
+    rep = st.upload_proof(2, 0, bogus_digest, bad_path)
+    check("misrouted proof rejected at store",
+          rep["rejected"] and not rep["accepted"]
+          and rep["status"] == PROOF_INVALID)
+    check("rejection reports previous proof kept",
+          rep["kept_previous_proof"] is True
+          and rep["effective_status"] == VERIFIED
+          and rep["accepted_digest"] == levels[2][0].hex())
+    check("rejected digest surfaced in report",
+          rep["rejected_digest"] == bogus_digest.hex()
+          and rep["rejected_count"] == 1)
+    check("rejection does zero digest reads", rep["digest_reads"] == 0)
+
+    row = {r["index"]: r for r in st.subtree_rows() if r["level"] == 2}[0]
+    check("accepted anchor untouched by rejection",
+          row["status"] == VERIFIED and row["digest"] == levels[2][0].hex()
+          and row["path_len"] == h - 2)
+    check("rejected digest kept in banner",
+          row["rejected_digest"] == bogus_digest.hex()
+          and row["rejected_count"] == 1 and row["rejected_at"] is not None)
+    check("rejection counter bumped",
+          st.counters["proof_rejections_total"] == 1)
+
+    # verified bodies stay downloadable and still refuse overwrites
+    check("verified chunk still downloadable after rejection",
+          st.open_verified_body(1) == chunks[1])
+    try:
+        st.upload_chunk(0, b"overwrite attempt")
+        check("verified chunk still protected", False)
+    except VerifiedError:
+        check("verified chunk still protected", True)
+
+    # a second misroute updates only the banner, never the anchor
+    bogus2 = bytes((i + 11) for i in range(32))
+    rep = st.upload_proof(2, 0, bogus2, bad_path)
+    check("second rejection keeps valid proof",
+          rep["kept_previous_proof"] and rep["rejected_count"] == 2)
+    row = {r["index"]: r for r in st.subtree_rows() if r["level"] == 2}[0]
+    check("banner holds latest rejected digest",
+          row["rejected_digest"] == bogus2.hex()
+          and row["rejected_count"] == 2 and row["status"] == VERIFIED)
+    check("rejection counter accumulates",
+          st.counters["proof_rejections_total"] == 2)
+
+    # repaired/re-sent bodies of OTHER unverified leaves still fold against
+    # the originally accepted proof (anchor digest was never clobbered)
+    st.upload_proof(2, 1, levels[2][1], proof_for(levels, 2, 1))
+    st.upload_proof(2, 2, levels[2][2], proof_for(levels, 2, 2))
+    st.upload_proof(2, 3, levels[2][3], proof_for(levels, 2, 3))
+    for i in range(4, 16):
+        st.upload_chunk(i, chunks[i])
+    check("remaining subtrees verify against their accepted proofs",
+          all(st.leaf_is_verified(i) for i in range(n)))
+    check("banners do not change leaf verification",
+          sum(1 for s in st.leaf_states() if s["proof_rejected"]) == 4
+          and all(s["status"] == "verified" for s in st.leaf_states()))
+
+    # re-sending the genuine proof is accepted and CLEARS the banner, even
+    # though nothing about the bodies changed
+    rep = st.upload_proof(2, 0, levels[2][0], good_path)
+    check("re-sent valid proof accepted", rep["accepted"]
+          and rep["status"] == VERIFIED and rep["rejected_count"] == 0)
+    row = {r["index"]: r for r in st.subtree_rows() if r["level"] == 2}[0]
+    check("banner cleared by accepted proof",
+          row["rejected_digest"] is None and row["rejected_count"] == 0)
+    leaf0 = {s["index"]: s for s in st.leaf_states()}[0]
+    check("leaf rejection flag cleared", not leaf0["proof_rejected"])
+    check("rejection total counter is historical (not decremented)",
+          st.counters["proof_rejections_total"] == 2)
+
+
+def test_invalid_only_subtree_and_pending_banner() -> None:
+    print("[invalid-only subtree + banner survives pending/mismatch]")
+    st = fresh_store()
+    n = 8
+    chunks = make_chunks(n)
+    leaves = [merkle.leaf_digest(c) for c in chunks]
+    levels = merkle.build_levels(leaves)
+    root = levels[-1][0]
+    st.initialize(n, root.hex())
+
+    # subtree L2#1 only ever receives an invalid proof: it stays flagged
+    good = proof_for(levels, 2, 1)
+    bad_path = [bytes(32)] + good[1:]
+    rep = st.upload_proof(2, 1, levels[2][1], bad_path)
+    check("invalid-only subtree marked proof_invalid",
+          rep["status"] == PROOF_INVALID and not rep["kept_previous_proof"])
+    states = {s["index"]: s for s in st.leaf_states()}
+    check("invalid-only range marked error",
+          all(states[i]["status"] == "mismatch"
+              and states[i]["proof_rejected"] for i in range(4, 8)))
+    check("unaffected range not flagged",
+          all(not states[i]["proof_rejected"] for i in range(0, 4)))
+
+    # bodies arriving do not repair a proof_invalid anchor
+    for i in range(4, 8):
+        st.upload_chunk(i, chunks[i])
+    check("bodies do not clear proof_invalid",
+          not st.leaf_is_verified(4))
+    row = {r["index"]: r for r in st.subtree_rows() if r["level"] == 2}[1]
+    check("invalid-only banner retained", row["rejected_digest"] is not None)
+
+    # now a valid proof arrives: banner clears, subtree verifies
+    rep = st.upload_proof(2, 1, levels[2][1], good)
+    check("valid proof flips invalid-only subtree",
+          rep["accepted"] and rep["status"] == VERIFIED)
+    check("invalid-only banner cleared",
+          {r["index"]: r for r in st.subtree_rows()
+           if r["level"] == 2}[1]["rejected_digest"] is None)
+
+    # a rejection while a proof is accepted but bodies are pending/mismatched
+    # keeps the accepted proof and clears only on the next valid proof
+    st2 = fresh_store()
+    st2.initialize(n, root.hex())
+    st2.upload_proof(1, 0, levels[1][0], proof_for(levels, 1, 0))  # pending
+    st2.upload_proof(1, 0, bytes(32),
+                     [bytes(32)] * (st2.height - 1))  # misroute
+    row = {r["index"]: r for r in st2.subtree_rows() if r["level"] == 1}[0]
+    check("misroute on pending anchor preserves pending proof",
+          row["status"] == PENDING and row["digest"] == levels[1][0].hex()
+          and row["rejected_count"] == 1)
+    # body mismatch case: wrong body for leaf 0, valid proof already anchored
+    st2.upload_chunk(0, b"wrong-body" + bytes(54))
+    st2.upload_chunk(1, chunks[1])
+    row = {r["index"]: r for r in st2.subtree_rows() if r["level"] == 1}[0]
+    check("body mismatch still detected via preserved proof",
+          row["status"] == BODY_MISMATCH)
+    st2.upload_chunk(0, chunks[0])  # repair body
+    check("repair verifies against preserved proof", st2.leaf_is_verified(0))
+    # banner remains until another valid proof for THIS subtree arrives
+    row = {r["index"]: r for r in st2.subtree_rows() if r["level"] == 1}[0]
+    check("banner persists across body repair",
+          row["rejected_digest"] is not None)
+    st2.upload_proof(1, 0, levels[1][0], proof_for(levels, 1, 0))
+    row = {r["index"]: r for r in st2.subtree_rows() if r["level"] == 1}[0]
+    check("valid proof clears banner even after repair",
+          row["rejected_digest"] is None and row["status"] == VERIFIED)
+
+
+def test_rejection_persistence_and_migration() -> None:
+    print("[rejection persistence + legacy volume migration]")
+    data_dir = tempfile.mkdtemp(prefix="recovery-rej-")
+    n = 8
+    chunks = make_chunks(n)
+    leaves = [merkle.leaf_digest(c) for c in chunks]
+    levels = merkle.build_levels(leaves)
+
+    st = RecoveryStore(data_dir)
+    st.initialize(n, levels[-1][0].hex())
+    good = proof_for(levels, 2, 0)
+    st.upload_proof(2, 0, levels[2][0], good)          # accepted, pending
+    bogus = bytes(range(32))
+    st.upload_proof(2, 0, bogus, [bytes(32)] + good[1:])  # rejected
+    st.upload_proof(2, 1, levels[2][1],
+                    [bytes(32)] + proof_for(levels, 2, 1)[1:])  # invalid-only
+    st.upload_chunk(0, chunks[0])
+    st.close()
+
+    st2 = RecoveryStore(data_dir)
+    rows = {(r["level"], r["index"]): r for r in st2.subtree_rows()}
+    r0 = rows[(2, 0)]
+    check("accepted proof survives restart",
+          r0["status"] == PENDING and r0["digest"] == levels[2][0].hex())
+    check("rejection banner survives restart",
+          r0["rejected_digest"] == bogus.hex() and r0["rejected_count"] == 1)
+    check("invalid-only anchor survives restart",
+          rows[(2, 1)]["status"] == PROOF_INVALID
+          and rows[(2, 1)]["rejected_count"] == 1)
+    check("rejection counter survives restart",
+          st2.counters["proof_rejections_total"] == 2)
+    snap = st2.snapshot()
+    check("snapshot lists subtrees with rejection",
+          {t["index"] for t in snap["subtrees_with_rejection"]} == {0, 1})
+    st2.close()
+
+    # legacy volume: build an old-schema database by hand (no rejected_*
+    # columns, including a proof_invalid row written by the old code)
+    legacy_dir = tempfile.mkdtemp(prefix="recovery-legacy-")
+    conn = sqlite3.connect(str(Path(legacy_dir) / "recovery.db"))
+    conn.executescript(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "CREATE TABLE digests(level INTEGER NOT NULL, idx INTEGER NOT NULL, "
+        "digest BLOB NOT NULL, PRIMARY KEY(level, idx));"
+        "CREATE TABLE anchors(level INTEGER NOT NULL, idx INTEGER NOT NULL, "
+        "status TEXT NOT NULL, digest BLOB NOT NULL, path_json TEXT NOT NULL "
+        "DEFAULT '', updated_at REAL NOT NULL, PRIMARY KEY(level, idx));"
+        "CREATE TABLE counters(key TEXT PRIMARY KEY, value INTEGER NOT NULL);"
+    )
+    conn.executemany("INSERT INTO meta(key,value) VALUES(?,?)", [
+        ("leaf_count", str(n)), ("root", levels[-1][0].hex()),
+        ("created_at", "1.0"),
+    ])
+    legacy_digest = bytes((x ^ 0x55) for x in levels[2][0])
+    conn.execute("INSERT INTO anchors VALUES(?,?,?,?,?,?)",
+                 (2, 0, PROOF_INVALID, legacy_digest, "[]", 2.0))
+    conn.execute("INSERT INTO counters VALUES(?,?)",
+                 ("proof_rejections_total", 1))
+    conn.commit()
+    conn.close()
+
+    st3 = RecoveryStore(legacy_dir)  # triggers _migrate()
+    cols = {r[1] for r in st3._conn.execute("PRAGMA table_info(anchors)")}
+    check("legacy schema gains rejection columns",
+          {"rejected_digest", "rejected_path_json", "rejected_at",
+           "rejected_count"} <= cols)
+    row = {r["index"]: r for r in st3.subtree_rows() if r["level"] == 2}[0]
+    check("legacy proof_invalid backfilled as rejected banner",
+          row["status"] == PROOF_INVALID
+          and row["rejected_digest"] == legacy_digest.hex()
+          and row["rejected_count"] == 1)
+    check("legacy counter preserved",
+          st3.counters["proof_rejections_total"] == 1)
+    # valid proof after upgrade clears the backfilled banner
+    st3.upload_proof(2, 0, levels[2][0], good)
+    row = {r["index"]: r for r in st3.subtree_rows() if r["level"] == 2}[0]
+    check("post-migration valid proof clears banner",
+          row["rejected_digest"] is None and row["status"] == PENDING)
+    st3.close()
+
+
 def test_persistence_across_restart() -> None:
     print("[persistence across restart]")
     data_dir = tempfile.mkdtemp(prefix="recovery-restart-")
@@ -358,6 +605,54 @@ def test_flask_end_to_end() -> None:
     )
     check("verified overwrite HTTP 409", r.status_code == 409)
 
+    # misrouted proof over an already verified subtree: HTTP 400, the
+    # accepted proof survives and the rejection banner is exposed
+    good_l2_0 = [p.hex() for p in proof_for(levels, 2, 0)]
+    bogus = bytes((i + 3) for i in range(32)).hex()
+    r = client.post("/proofs", json={
+        "level": 2, "index": 0, "digest": bogus,
+        "path": [bytes(32).hex()] + good_l2_0[1:],
+    }, headers={"Accept": "application/json"})
+    check("misrouted proof HTTP 400 + report",
+          r.status_code == 400
+          and r.get_json()["report"]["kept_previous_proof"]
+          and r.get_json()["report"]["rejected_digest"] == bogus)
+    snap = client.get("/snapshot").get_json()
+    t0 = next(t for t in snap["subtrees"]
+              if t["level"] == 2 and t["index"] == 0)
+    check("snapshot shows accepted digest + rejected digest together",
+          t0["status"] == VERIFIED and t0["rejected_digest"] == bogus
+          and t0["rejected_count"] == 1)
+    check("snapshot rejection summary populated",
+          any(x["index"] == 0 and x["level"] == 2
+              for x in snap["subtrees_with_rejection"]))
+    check("leaf body verification still verified after rejection",
+          all(s["status"] == "verified" for s in snap["leaves"][:4]))
+    # HTML form upload of a proof is also rejected (redirect + flash), and
+    # the rendered page contains the rejected-digest column
+    form_bogus = bytes((i + 9) for i in range(32)).hex()
+    r = client.post("/proofs", data={
+        "level": "2", "index": "0", "digest": form_bogus,
+        "path": json.dumps([bytes(32).hex()] + good_l2_0[1:]),
+    })
+    check("form-encoded misroute redirects with flash", r.status_code == 302)
+    page = client.get("/").data.decode()
+    check("page renders rejection banner next to accepted result",
+          "最近拒收证明摘要" in page and form_bogus[:16] in page
+          and "已接受摘要" in page)
+    # re-sent valid proof via form clears the banner
+    r = client.post("/proofs", data={
+        "level": "2", "index": "0",
+        "digest": levels[2][0].hex(),
+        "path": json.dumps(good_l2_0),
+    })
+    check("form-encoded valid proof accepted", r.status_code == 302)
+    snap = client.get("/snapshot").get_json()
+    t0 = next(t for t in snap["subtrees"]
+              if t["level"] == 2 and t["index"] == 0)
+    check("banner cleared through HTML form flow",
+          t0["rejected_digest"] is None and t0["status"] == VERIFIED)
+
     # HTML page renders
     r = client.get("/")
     check("status page renders", r.status_code == 200
@@ -382,6 +677,9 @@ def main() -> int:
     test_store_lifecycle()
     test_mismatch_and_repair()
     test_read_budget_and_no_body_reread()
+    test_misrouted_proof_keeps_valid_proof()
+    test_invalid_only_subtree_and_pending_banner()
+    test_rejection_persistence_and_migration()
     test_persistence_across_restart()
     test_flask_end_to_end()
     print(f"\n{PASS} passed, {FAIL} failed, {time.time() - t0:.1f}s")

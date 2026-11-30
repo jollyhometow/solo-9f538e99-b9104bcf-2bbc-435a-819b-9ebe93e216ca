@@ -16,6 +16,7 @@ or an ``X-Requested-With`` header, and otherwise redirects back with a flash.
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 from flask import (
@@ -25,7 +26,7 @@ from flask import (
 
 from . import merkle
 from .store import (
-    BAD_STATUSES, PROOF_INVALID, RecoveryError, RecoveryStore, VerifiedError,
+    BAD_STATUSES, RecoveryError, RecoveryStore, VerifiedError,
 )
 
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
@@ -35,6 +36,9 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
     app = Flask(__name__)
     app.secret_key = os.environ.get("RECOVERY_SECRET", "cold-recovery-dev-secret")
     app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+    app.jinja_env.filters["datetime"] = lambda ts: time.strftime(
+        "%Y-%m-%d %H:%M:%S", time.localtime(float(ts))
+    )
     store = RecoveryStore(data_dir or os.environ.get(
         "RECOVERY_DATA", "/data"
     ))
@@ -133,23 +137,31 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
         except (RecoveryError, KeyError, TypeError, ValueError) as exc:
             return fail(exc if isinstance(exc, RecoveryError)
                         else RecoveryError(f"bad input: {exc}"))
+        lo, hi = report["span"]
+        if report.get("rejected"):
+            # 证明折不回封存根即拒收，绝不写为锚点；报告里仍带回被拒收的
+            # 摘要，若已有有效证明则说明原证明继续生效。
+            msg = (
+                f"范围 [{lo},{hi}) 的证明被拒收：路径折不回封存根"
+                f"（拒收摘要 {report['rejected_digest'][:16]}…）"
+            )
+            if report.get("kept_previous_proof"):
+                msg += "；原有有效证明保留，补片仍按原证明核验"
+            if wants_json():
+                return jsonify({"ok": False, "error": msg,
+                                "report": report}), 400
+            flash(msg, "error")
+            return redirect(url_for("index"))
+        msg = f"范围 [{lo},{hi}) 的证明已接受：{report['status']}；拒收提示已清除"
         if wants_json():
             return jsonify({"ok": True, "report": report})
-        lo, hi = report["span"]
-        if report["status"] == PROOF_INVALID:
-            flash(f"proof rejected for range [{lo},{hi}): "
-                  "does not fold to the sealed root", "error")
-        else:
-            flash(
-                f"proof accepted for range [{lo},{hi}): {report['status']}",
-                "ok" if report["status"] == "verified" else "info",
-            )
+        flash(msg, "ok" if report["status"] == "verified" else "info")
         return redirect(url_for("index"))
 
     @app.get("/download/<int:leaf_idx>")
     def download(leaf_idx: int):
         try:
-            data = store.open_verified_body(leaf_idx)
+            store.open_verified_body(leaf_idx)
         except RecoveryError as exc:
             return fail(exc, status=403)
         return send_file(

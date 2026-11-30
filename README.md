@@ -15,7 +15,8 @@ samples/
   generate_sample.py  生成确定性样例卷、子树证明与分批清单
   drive_sample.py     真实 HTTP 驱动：两种到达顺序 + 混合批次 + 篡改修复
 tests/
-  selftest.py   纯函数 / 存储语义 / Flask 端到端 / 重启持久化（69 项）
+  selftest.py   纯函数 / 存储语义 / 拒收不覆盖 / 旧卷迁移 / Flask 端到端 /
+                重启持久化（118 项）
 Dockerfile, docker-compose.yml, requirements.txt
 ```
 
@@ -36,12 +37,20 @@ Dockerfile, docker-compose.yml, requirements.txt
    - 未验证片可重传，旧正文被原子替换，其祖先摘要先失效再重算；
    - 上传路径**从不回读已存正文**，叶子摘要直接由入站字节计算。
 3. `POST /proofs` 另传子树摘要 + 路径证明：
-   - 路径折叠不等于根 → 标记 `proof_invalid`，对应整片范围在页面标红；
+   - 路径折叠不等于根 → **拒收（HTTP 400）**，绝不写为该子树的锚点：
+     已有有效证明时原证明原样保留，补齐或重传的正文仍按原有效证明核验；
+     该子树从没收到过有效证明时才标 `proof_invalid`，整片范围页面标红。
+   - 每次拒收只更新该子树的“最近拒收”栏（拒收摘要、路径、时间、累计次数），
+     恢复页与 `/snapshot` 同时展示正文核验结果（已接受摘要 + 锚点状态）
+     与最近一次被拒收的证明摘要。
+   - **只有该子树收到能折回封存根的有效证明才清除拒收提示**——即使正文仍
+     缺片（`pending`）或不匹配（`body_mismatch`）；补片/修片本身不清提示。
    - 证明有效但摘要与当前正文不符 → `body_mismatch`，同样标红范围，
      重传正确的未验证片后自动翻为 `verified`；
    - 证明有效且正文未齐 → `pending`，到齐即自动验证。
 4. 只有某片处于 `verified` 子树内时 `GET /download/<i>` 才开放，
-   按子树粒度放行，不等整卷。
+   按子树粒度放行，不等整卷；已验证片的补传一律 409，拒收错传证明也不会
+   改变这一保护。
 
 ## 读取预算与实读计数
 
@@ -55,7 +64,10 @@ Dockerfile, docker-compose.yml, requirements.txt
 ## 持久化与重启
 
 - `bodies/NNNNNNNN.bin`：正文，原子替换；`recovery.db`：摘要、锚点、计数器。
-- 重启后已验证 / 待验证片、pending/异常锚点、计数器全部保留，可继续补传。
+- 重启后已验证 / 待验证片、pending/异常锚点、**拒收提示（最近拒收摘要与次数）**、
+  计数器全部保留，可继续补传。
+- 旧版 SQLite 数据卷（无 `rejected_*` 列）启动时自动 `ALTER TABLE` 迁移并回填：
+  旧的 `proof_invalid` 锚点会补成“最近拒收”记录，核验结果不丢。
 - 部署固定 **1 个 worker + 多线程**（内存连接与精确计数依赖单进程），
   所有变更在同一把锁内完成。
 
@@ -86,6 +98,11 @@ python samples/generate_sample.py --leaves 16 --subtree-level 2 \
 python samples/drive_sample.py --mode bodies-first
 python samples/drive_sample.py --mode proofs-first
 python samples/drive_sample.py --mode mixed --tamper   # 含篡改-修复演示
+
+# 2b) 错传证明恢复演练（两阶段，中间重启服务/容器，沿用同一数据卷）
+python samples/drive_sample.py --mode misroute --phase 1   # 错传→拒收→下载保护
+#   docker compose restart recovery   （或重启本地进程；数据卷不变）
+python samples/drive_sample.py --mode misroute --phase 2   # 状态保留→有效证明清提示
 
 # 3) 自测（不依赖网络服务）
 python -m tests.selftest
